@@ -1,14 +1,19 @@
 #!/bin/bash
-# grok-imagine-send.sh
-# Generate an image with Grok Imagine and send it via OpenClaw
+# clawra-selfie.sh
+# Edit a reference image with EvoLink Seedream 4.5 and send it via OpenClaw
 #
-# Usage: ./grok-imagine-send.sh "<prompt>" "<channel>" ["<caption>"]
+# Usage: ./scripts/clawra-selfie.sh "<prompt>" "<channel>" ["<caption>"] ["<size>"]
 #
 # Environment variables required:
-#   FAL_KEY - Your fal.ai API key
+#   EVOLINK_API_KEY - Your EvoLink API key (Bearer token)
+# Optional:
+#   EVOLINK_BASE_URL - default: https://api.evolink.ai
+#   EVOLINK_MODEL - default: doubao-seedream-4.5
+#   EVOLINK_SIZE - default: 2304x4096
+#   CLAWRA_REFERENCE_IMAGE_URL - default: https://cdn.jsdelivr.net/gh/SumeLabs/clawra@main/assets/clawra.png
 #
 # Example:
-#   FAL_KEY=your_key ./grok-imagine-send.sh "A sunset over mountains" "#art" "Check this out!"
+#   EVOLINK_API_KEY=your_key ./scripts/clawra-selfie.sh "wearing a santa hat, mirror selfie" "#art" "Check this out!" "2304x4096"
 
 set -euo pipefail
 
@@ -31,9 +36,8 @@ log_error() {
 }
 
 # Check required environment variables
-if [ -z "${FAL_KEY:-}" ]; then
-    log_error "FAL_KEY environment variable not set"
-    echo "Get your API key from: https://fal.ai/dashboard/keys"
+if [ -z "${EVOLINK_API_KEY:-}" ]; then
+    log_error "EVOLINK_API_KEY environment variable not set"
     exit 1
 fi
 
@@ -55,64 +59,105 @@ fi
 # Parse arguments
 PROMPT="${1:-}"
 CHANNEL="${2:-}"
-CAPTION="${3:-Generated with Grok Imagine}"
-ASPECT_RATIO="${4:-1:1}"
-OUTPUT_FORMAT="${5:-jpeg}"
+CAPTION="${3:-Generated with Seedream 4.5}"
+SIZE="${4:-${EVOLINK_SIZE:-2304x4096}}"
 
 if [ -z "$PROMPT" ] || [ -z "$CHANNEL" ]; then
-    echo "Usage: $0 <prompt> <channel> [caption] [aspect_ratio] [output_format]"
+    echo "Usage: $0 <prompt> <channel> [caption] [size]"
     echo ""
     echo "Arguments:"
-    echo "  prompt        - Image description (required)"
+    echo "  prompt        - Edit instruction (required)"
     echo "  channel       - Target channel (required) e.g., #general, @user"
-    echo "  caption       - Message caption (default: 'Generated with Grok Imagine')"
-    echo "  aspect_ratio  - Image ratio (default: 1:1) Options: 2:1, 16:9, 4:3, 1:1, 3:4, 9:16"
-    echo "  output_format - Image format (default: jpeg) Options: jpeg, png, webp"
+    echo "  caption       - Message caption (default: 'Generated with Seedream 4.5')"
+    echo "  size          - Output size (default: 2304x4096) e.g., 2304x4096"
     echo ""
     echo "Example:"
-    echo "  $0 \"A cyberpunk city at night\" \"#art-gallery\" \"AI Art!\""
+    echo "  $0 \"wearing a cowboy hat, mirror selfie\" \"#art-gallery\" \"AI Selfie!\" \"2304x4096\""
     exit 1
 fi
 
-log_info "Generating image with Grok Imagine..."
+EVOLINK_BASE_URL="${EVOLINK_BASE_URL:-https://api.evolink.ai}"
+EVOLINK_MODEL="${EVOLINK_MODEL:-doubao-seedream-4.5}"
+REFERENCE_IMAGE_URL="${CLAWRA_REFERENCE_IMAGE_URL:-https://cdn.jsdelivr.net/gh/SumeLabs/clawra@main/assets/clawra.png}"
+
+log_info "Editing reference image with Seedream 4.5..."
 log_info "Prompt: $PROMPT"
-log_info "Aspect ratio: $ASPECT_RATIO"
+log_info "Size: $SIZE"
 
-# Generate image via fal.ai
-RESPONSE=$(curl -s -X POST "https://fal.run/xai/grok-imagine-image" \
-    -H "Authorization: Key $FAL_KEY" \
+# Create task
+CREATE_PAYLOAD=$(jq -n \
+  --arg model "$EVOLINK_MODEL" \
+  --arg prompt "$PROMPT" \
+  --arg size "$SIZE" \
+  --arg ref "$REFERENCE_IMAGE_URL" \
+  '{model: $model, prompt: $prompt, n: 1, size: $size, image_urls: [$ref]}')
+
+CREATE_RESPONSE=$(curl -s -X POST "$EVOLINK_BASE_URL/v1/images/generations" \
+    -H "Authorization: Bearer $EVOLINK_API_KEY" \
     -H "Content-Type: application/json" \
-    -d "{
-        \"prompt\": $(echo "$PROMPT" | jq -Rs .),
-        \"num_images\": 1,
-        \"aspect_ratio\": \"$ASPECT_RATIO\",
-        \"output_format\": \"$OUTPUT_FORMAT\"
-    }")
+    -d "$CREATE_PAYLOAD")
 
-# Check for errors in response
-if echo "$RESPONSE" | jq -e '.error' > /dev/null 2>&1; then
-    ERROR_MSG=$(echo "$RESPONSE" | jq -r '.error // .detail // "Unknown error"')
-    log_error "Image generation failed: $ERROR_MSG"
+TASK_ID=$(echo "$CREATE_RESPONSE" | jq -r '.task_id // .data.task_id // .id // empty')
+if [ -z "$TASK_ID" ]; then
+    log_error "Failed to create EvoLink task (missing task id)"
+    echo "Response: $CREATE_RESPONSE"
     exit 1
 fi
 
-# Extract image URL
-IMAGE_URL=$(echo "$RESPONSE" | jq -r '.images[0].url // empty')
+log_info "Task created: $TASK_ID"
 
-if [ -z "$IMAGE_URL" ]; then
-    log_error "Failed to extract image URL from response"
-    echo "Response: $RESPONSE"
-    exit 1
-fi
+# Poll task
+START_TS=$(date +%s)
+TIMEOUT_SEC=180
+SLEEP_SEC=1
+
+while true; do
+    NOW_TS=$(date +%s)
+    ELAPSED=$((NOW_TS - START_TS))
+    if [ "$ELAPSED" -ge "$TIMEOUT_SEC" ]; then
+        log_error "Timed out waiting for task to complete: $TASK_ID"
+        exit 1
+    fi
+
+    TASK_RESPONSE=$(curl -s -X GET "$EVOLINK_BASE_URL/v1/tasks/$TASK_ID" \
+        -H "Authorization: Bearer $EVOLINK_API_KEY" \
+        -H "Content-Type: application/json")
+
+    STATUS=$(echo "$TASK_RESPONSE" | jq -r '.status // .data.status // empty' | tr '[:upper:]' '[:lower:]')
+    PROGRESS=$(echo "$TASK_RESPONSE" | jq -r '.progress // .data.progress // empty')
+
+    if [ -n "$STATUS" ]; then
+        if [ -n "$PROGRESS" ] && [ "$PROGRESS" != "null" ]; then
+            log_info "Task status: $STATUS (progress: $PROGRESS)"
+        else
+            log_info "Task status: $STATUS"
+        fi
+    fi
+
+    if [ "$STATUS" = "completed" ] || [ "$STATUS" = "succeeded" ] || [ "$STATUS" = "success" ] || [ "$STATUS" = "done" ]; then
+        IMAGE_URL=$(echo "$TASK_RESPONSE" | jq -r '.results[0] // .data.results[0] // .images[0].url // .data.images[0].url // empty')
+        if [ -z "$IMAGE_URL" ]; then
+            log_error "Task completed but no image URL found"
+            echo "Response: $TASK_RESPONSE"
+            exit 1
+        fi
+        break
+    fi
+
+    if [ "$STATUS" = "failed" ] || [ "$STATUS" = "error" ] || [ "$STATUS" = "canceled" ] || [ "$STATUS" = "cancelled" ]; then
+        log_error "Task failed: $TASK_ID"
+        echo "Response: $TASK_RESPONSE"
+        exit 1
+    fi
+
+    sleep "$SLEEP_SEC"
+    if [ "$SLEEP_SEC" -lt 5 ]; then
+        SLEEP_SEC=$((SLEEP_SEC + 1))
+    fi
+done
 
 log_info "Image generated successfully!"
 log_info "URL: $IMAGE_URL"
-
-# Get revised prompt if available
-REVISED_PROMPT=$(echo "$RESPONSE" | jq -r '.revised_prompt // empty')
-if [ -n "$REVISED_PROMPT" ]; then
-    log_info "Revised prompt: $REVISED_PROMPT"
-fi
 
 # Send via OpenClaw
 log_info "Sending to channel: $CHANNEL"

@@ -10,7 +10,7 @@ npx clawra@latest
 
 This will:
 1. Check OpenClaw is installed
-2. Guide you to get a fal.ai API key
+2. Guide you to get an EvoLink API key
 3. Install the skill to `~/.openclaw/skills/clawra-selfie/`
 4. Configure OpenClaw to use the skill
 5. Add selfie capabilities to your agent's SOUL.md
@@ -32,7 +32,7 @@ Clawra Selfie enables your OpenClaw agent to:
 ## Prerequisites
 
 - [OpenClaw](https://github.com/openclaw/openclaw) installed and configured
-- [fal.ai](https://fal.ai) account (free tier available)
+- EvoLink API key (Seedream 4.5)
 
 ## Manual Installation
 
@@ -40,7 +40,9 @@ If you prefer manual setup:
 
 ### 1. Get API Key
 
-Visit [fal.ai/dashboard/keys](https://fal.ai/dashboard/keys) and create an API key.
+See EvoLink docs and create an API key:
+
+`https://docs.evolink.ai/en/api-manual/image-series/seedream/seedream-4.5-image-generate`
 
 ### 2. Clone the Skill
 
@@ -59,7 +61,8 @@ Add to `~/.openclaw/openclaw.json`:
       "clawra-selfie": {
         "enabled": true,
         "env": {
-          "FAL_KEY": "your_fal_key_here"
+          "EVOLINK_API_KEY": "your_evolink_key_here",
+          "EVOLINK_SIZE": "2304x4096"
         }
       }
     }
@@ -101,7 +104,7 @@ This ensures consistent appearance across all generated images.
 
 ## Technical Details
 
-- **Image Generation**: xAI Grok Imagine via fal.ai
+- **Image Generation**: Seedream 4.5 via EvoLink (reference image editing)
 - **Messaging**: OpenClaw Gateway API
 - **Supported Platforms**: Discord, Telegram, WhatsApp, Slack, Signal, MS Teams
 

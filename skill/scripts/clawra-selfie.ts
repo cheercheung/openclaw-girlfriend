@@ -1,14 +1,18 @@
 /**
- * Grok Imagine to OpenClaw Integration
+ * EvoLink Seedream 4.5 (Reference Edit) to OpenClaw Integration
  *
- * Generates images using xAI's Grok Imagine model via fal.ai
+ * Edits a fixed reference image using EvoLink's Seedream 4.5 API
  * and sends them to messaging channels via OpenClaw.
  *
  * Usage:
- *   npx ts-node grok-imagine-send.ts "<prompt>" "<channel>" ["<caption>"]
+ *   npx ts-node skill/scripts/clawra-selfie.ts "<prompt>" "<channel>" ["<caption>"] ["<size>"]
  *
  * Environment variables:
- *   FAL_KEY - Your fal.ai API key
+ *   EVOLINK_API_KEY - Your EvoLink API key (Bearer token)
+ *   EVOLINK_BASE_URL - EvoLink API base URL (default: https://api.evolink.ai)
+ *   EVOLINK_MODEL - Model name (default: doubao-seedream-4.5)
+ *   EVOLINK_SIZE - Default size (default: 2304x4096)
+ *   CLAWRA_REFERENCE_IMAGE_URL - Reference image URL override (optional)
  *   OPENCLAW_GATEWAY_URL - OpenClaw gateway URL (default: http://localhost:18789)
  *   OPENCLAW_GATEWAY_TOKEN - Gateway auth token (optional)
  */
@@ -19,24 +23,16 @@ import { promisify } from "util";
 const execAsync = promisify(exec);
 
 // Types
-interface GrokImagineInput {
+interface SeedreamEditInput {
   prompt: string;
-  num_images?: number;
-  aspect_ratio?: AspectRatio;
-  output_format?: OutputFormat;
+  n?: number;
+  size?: string;
+  referenceImageUrl?: string;
 }
 
-interface GrokImagineImage {
-  url: string;
-  content_type: string;
-  file_name?: string;
-  width: number;
-  height: number;
-}
-
-interface GrokImagineResponse {
-  images: GrokImagineImage[];
-  revised_prompt?: string;
+interface SeedreamEditResponse {
+  taskId: string;
+  imageUrls: string[];
 }
 
 interface OpenClawMessage {
@@ -46,29 +42,12 @@ interface OpenClawMessage {
   media?: string;
 }
 
-type AspectRatio =
-  | "2:1"
-  | "20:9"
-  | "19.5:9"
-  | "16:9"
-  | "4:3"
-  | "3:2"
-  | "1:1"
-  | "2:3"
-  | "3:4"
-  | "9:16"
-  | "9:19.5"
-  | "9:20"
-  | "1:2";
-
-type OutputFormat = "jpeg" | "png" | "webp";
-
 interface GenerateAndSendOptions {
   prompt: string;
   channel: string;
   caption?: string;
-  aspectRatio?: AspectRatio;
-  outputFormat?: OutputFormat;
+  size?: string;
+  referenceImageUrl?: string;
   useClaudeCodeCLI?: boolean;
 }
 
@@ -77,70 +56,185 @@ interface Result {
   imageUrl: string;
   channel: string;
   prompt: string;
-  revisedPrompt?: string;
+  taskId: string;
 }
 
-// Check for fal.ai client
-let falClient: any;
-try {
-  const { fal } = require("@fal-ai/client");
-  falClient = fal;
-} catch {
-  // Will use fetch instead
-  falClient = null;
+const DEFAULT_EVOLINK_BASE_URL = "https://api.evolink.ai";
+const DEFAULT_EVOLINK_MODEL = "doubao-seedream-4.5";
+const DEFAULT_EVOLINK_SIZE = "2304x4096";
+const DEFAULT_REFERENCE_IMAGE_URL =
+  "https://cdn.jsdelivr.net/gh/SumeLabs/clawra@main/assets/clawra.png";
+
+function requireEnv(name: string): string {
+  const value = process.env[name];
+  if (!value) {
+    throw new Error(`[ERROR] ${name} environment variable not set`);
+  }
+  return value;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function extractTaskId(payload: any): string | null {
+  if (!payload || typeof payload !== "object") {
+    return null;
+  }
+  return (
+    payload.task_id ||
+    payload.taskId ||
+    payload.id ||
+    payload.data?.task_id ||
+    payload.data?.taskId ||
+    payload.data?.id ||
+    null
+  );
+}
+
+function extractStatus(payload: any): string | null {
+  if (!payload || typeof payload !== "object") {
+    return null;
+  }
+  return payload.status || payload.data?.status || null;
+}
+
+function extractProgress(payload: any): number | null {
+  if (!payload || typeof payload !== "object") {
+    return null;
+  }
+  const progress = payload.progress ?? payload.data?.progress;
+  return typeof progress === "number" ? progress : null;
+}
+
+function extractImageUrls(payload: any): string[] {
+  if (!payload || typeof payload !== "object") {
+    return [];
+  }
+
+  const candidates =
+    payload.results ||
+    payload.data?.results ||
+    payload.images ||
+    payload.data?.images ||
+    payload.output ||
+    payload.data?.output ||
+    null;
+
+  if (Array.isArray(candidates)) {
+    const urls: string[] = [];
+    for (const item of candidates) {
+      if (typeof item === "string") {
+        urls.push(item);
+      } else if (item && typeof item === "object" && typeof item.url === "string") {
+        urls.push(item.url);
+      }
+    }
+    return urls;
+  }
+
+  return [];
 }
 
 /**
- * Generate image using Grok Imagine via fal.ai
+ * Edit reference image using EvoLink Seedream 4.5 (async task API)
  */
-async function generateImage(
-  input: GrokImagineInput
-): Promise<GrokImagineResponse> {
-  const falKey = process.env.FAL_KEY;
+async function generateImage(input: SeedreamEditInput): Promise<SeedreamEditResponse> {
+  const apiKey = requireEnv("EVOLINK_API_KEY");
+  const baseUrl = process.env.EVOLINK_BASE_URL || DEFAULT_EVOLINK_BASE_URL;
+  const model = process.env.EVOLINK_MODEL || DEFAULT_EVOLINK_MODEL;
+  const size = input.size || process.env.EVOLINK_SIZE || DEFAULT_EVOLINK_SIZE;
+  const referenceImageUrl =
+    input.referenceImageUrl ||
+    process.env.CLAWRA_REFERENCE_IMAGE_URL ||
+    DEFAULT_REFERENCE_IMAGE_URL;
 
-  if (!falKey) {
-    throw new Error(
-      "FAL_KEY environment variable not set. Get your key from https://fal.ai/dashboard/keys"
-    );
-  }
-
-  // Use fal client if available
-  if (falClient) {
-    falClient.config({ credentials: falKey });
-
-    const result = await falClient.subscribe("xai/grok-imagine-image", {
-      input: {
-        prompt: input.prompt,
-        num_images: input.num_images || 1,
-        aspect_ratio: input.aspect_ratio || "1:1",
-        output_format: input.output_format || "jpeg",
-      },
-    });
-
-    return result.data as GrokImagineResponse;
-  }
-
-  // Fallback to fetch
-  const response = await fetch("https://fal.run/xai/grok-imagine-image", {
+  const createResponse = await fetch(`${baseUrl}/v1/images/generations`, {
     method: "POST",
     headers: {
-      Authorization: `Key ${falKey}`,
+      Authorization: `Bearer ${apiKey}`,
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
+      model,
       prompt: input.prompt,
-      num_images: input.num_images || 1,
-      aspect_ratio: input.aspect_ratio || "1:1",
-      output_format: input.output_format || "jpeg",
+      n: input.n ?? 1,
+      size,
+      image_urls: [referenceImageUrl],
     }),
   });
 
-  if (!response.ok) {
-    const error = await response.text();
-    throw new Error(`Image generation failed: ${error}`);
+  if (!createResponse.ok) {
+    const errorText = await createResponse.text();
+    throw new Error(`[ERROR] EvoLink create-task failed: ${errorText}`);
   }
 
-  return response.json();
+  const createPayload = await createResponse.json();
+  const taskId = extractTaskId(createPayload);
+  if (!taskId) {
+    throw new Error(
+      `[ERROR] EvoLink create-task response missing task id: ${JSON.stringify(
+        createPayload
+      )}`
+    );
+  }
+
+  const timeoutMs = 120_000;
+  const start = Date.now();
+  let pollIntervalMs = 1000;
+
+  while (true) {
+    if (Date.now() - start > timeoutMs) {
+      throw new Error(`[ERROR] EvoLink task timeout after ${timeoutMs}ms: ${taskId}`);
+    }
+
+    const taskResponse = await fetch(`${baseUrl}/v1/tasks/${encodeURIComponent(taskId)}`, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+    });
+
+    if (!taskResponse.ok) {
+      const errorText = await taskResponse.text();
+      throw new Error(`[ERROR] EvoLink task poll failed: ${errorText}`);
+    }
+
+    const taskPayload = await taskResponse.json();
+    const status = extractStatus(taskPayload);
+    const progress = extractProgress(taskPayload);
+
+    if (status) {
+      if (typeof progress === "number") {
+        console.log(`[INFO] EvoLink task ${taskId} status=${status} progress=${progress}`);
+      } else {
+        console.log(`[INFO] EvoLink task ${taskId} status=${status}`);
+      }
+    }
+
+    const normalized = (status || "").toLowerCase();
+    if (["completed", "succeeded", "success", "done"].includes(normalized)) {
+      const imageUrls = extractImageUrls(taskPayload);
+      if (imageUrls.length === 0) {
+        throw new Error(
+          `[ERROR] EvoLink task completed but no image URLs found: ${JSON.stringify(
+            taskPayload
+          )}`
+        );
+      }
+      return { taskId, imageUrls };
+    }
+
+    if (["failed", "error", "canceled", "cancelled"].includes(normalized)) {
+      throw new Error(
+        `[ERROR] EvoLink task failed: ${taskId} payload=${JSON.stringify(taskPayload)}`
+      );
+    }
+
+    await sleep(pollIntervalMs);
+    pollIntervalMs = Math.min(5000, Math.floor(pollIntervalMs * 1.3));
+  }
 }
 
 /**
@@ -189,30 +283,27 @@ async function generateAndSend(options: GenerateAndSendOptions): Promise<Result>
   const {
     prompt,
     channel,
-    caption = "Generated with Grok Imagine",
-    aspectRatio = "1:1",
-    outputFormat = "jpeg",
+    caption = "Generated with Seedream 4.5",
+    size = process.env.EVOLINK_SIZE || DEFAULT_EVOLINK_SIZE,
+    referenceImageUrl,
     useClaudeCodeCLI = true,
   } = options;
 
-  console.log(`[INFO] Generating image with Grok Imagine...`);
+  console.log(`[INFO] Editing reference image with Seedream 4.5...`);
   console.log(`[INFO] Prompt: ${prompt}`);
-  console.log(`[INFO] Aspect ratio: ${aspectRatio}`);
+  console.log(`[INFO] Size: ${size}`);
 
-  // Generate image
+  // Edit image
   const imageResult = await generateImage({
     prompt,
-    num_images: 1,
-    aspect_ratio: aspectRatio,
-    output_format: outputFormat,
+    n: 1,
+    size,
+    referenceImageUrl,
   });
 
-  const imageUrl = imageResult.images[0].url;
+  const imageUrl = imageResult.imageUrls[0];
   console.log(`[INFO] Image generated: ${imageUrl}`);
-
-  if (imageResult.revised_prompt) {
-    console.log(`[INFO] Revised prompt: ${imageResult.revised_prompt}`);
-  }
+  console.log(`[INFO] Task ID: ${imageResult.taskId}`);
 
   // Send via OpenClaw
   console.log(`[INFO] Sending to channel: ${channel}`);
@@ -234,7 +325,7 @@ async function generateAndSend(options: GenerateAndSendOptions): Promise<Result>
     imageUrl,
     channel,
     prompt,
-    revisedPrompt: imageResult.revised_prompt,
+    taskId: imageResult.taskId,
   };
 }
 
@@ -244,33 +335,31 @@ async function main() {
 
   if (args.length < 2) {
     console.log(`
-Usage: npx ts-node grok-imagine-send.ts <prompt> <channel> [caption] [aspect_ratio] [output_format]
+Usage: npx ts-node skill/scripts/clawra-selfie.ts <prompt> <channel> [caption] [size]
 
 Arguments:
-  prompt        - Image description (required)
+  prompt        - Edit instruction (required)
   channel       - Target channel (required) e.g., #general, @user
-  caption       - Message caption (default: 'Generated with Grok Imagine')
-  aspect_ratio  - Image ratio (default: 1:1) Options: 2:1, 16:9, 4:3, 1:1, 3:4, 9:16
-  output_format - Image format (default: jpeg) Options: jpeg, png, webp
+  caption       - Message caption (default: 'Generated with Seedream 4.5')
+  size          - Output size (default: 2304x4096) e.g., 2304x4096
 
 Environment:
-  FAL_KEY       - Your fal.ai API key (required)
+  EVOLINK_API_KEY - Your EvoLink API key (required)
 
 Example:
-  FAL_KEY=your_key npx ts-node grok-imagine-send.ts "A cyberpunk city" "#art" "Check this out!"
+  EVOLINK_API_KEY=your_key npx ts-node skill/scripts/clawra-selfie.ts "wearing a cowboy hat, mirror selfie" "#art" "Check this out!" "2304x4096"
 `);
     process.exit(1);
   }
 
-  const [prompt, channel, caption, aspectRatio, outputFormat] = args;
+  const [prompt, channel, caption, size] = args;
 
   try {
     const result = await generateAndSend({
       prompt,
       channel,
       caption,
-      aspectRatio: aspectRatio as AspectRatio,
-      outputFormat: outputFormat as OutputFormat,
+      size,
     });
 
     console.log("\n--- Result ---");
@@ -286,8 +375,8 @@ export {
   generateImage,
   sendViaOpenClaw,
   generateAndSend,
-  GrokImagineInput,
-  GrokImagineResponse,
+  SeedreamEditInput,
+  SeedreamEditResponse,
   OpenClawMessage,
   GenerateAndSendOptions,
   Result,

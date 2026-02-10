@@ -170,7 +170,7 @@ ${c("magenta", "│")}  ${c("bright", "Clawra Selfie")} - OpenClaw Skill Install
 ${c("magenta", "└─────────────────────────────────────────┘")}
 
 Add selfie generation superpowers to your OpenClaw agent!
-Uses ${c("cyan", "xAI Grok Imagine")} via ${c("cyan", "fal.ai")} for image editing.
+Uses ${c("cyan", "Seedream 4.5")} via ${c("cyan", "EvoLink")} for reference image editing.
 `);
 }
 
@@ -207,40 +207,41 @@ async function checkPrerequisites() {
   return true;
 }
 
-// Get FAL API key
-async function getFalApiKey(rl) {
-  logStep("2/7", "Setting up fal.ai API key...");
+// Get EvoLink API key
+async function getEvoLinkApiKey(rl) {
+  logStep("2/7", "Setting up EvoLink API key...");
 
-  const FAL_URL = "https://fal.ai/dashboard/keys";
+  const EVOLINK_URL =
+    "https://docs.evolink.ai/en/api-manual/image-series/seedream/seedream-4.5-image-generate";
 
-  log(`\nTo use Grok Imagine, you need a fal.ai API key.`);
-  log(`${c("cyan", "→")} Get your key from: ${c("bright", FAL_URL)}\n`);
+  log(`\nTo use Seedream 4.5, you need an EvoLink API key.`);
+  log(`${c("cyan", "→")} Docs: ${c("bright", EVOLINK_URL)}\n`);
 
-  const openIt = await ask(rl, "Open fal.ai in browser? (Y/n): ");
+  const openIt = await ask(rl, "Open EvoLink docs in browser? (Y/n): ");
 
   if (openIt.toLowerCase() !== "n") {
     logInfo("Opening browser...");
-    if (!openBrowser(FAL_URL)) {
+    if (!openBrowser(EVOLINK_URL)) {
       logWarn("Could not open browser automatically");
-      logInfo(`Please visit: ${FAL_URL}`);
+      logInfo(`Please visit: ${EVOLINK_URL}`);
     }
   }
 
   log("");
-  const falKey = await ask(rl, "Enter your FAL_KEY: ");
+  const apiKey = await ask(rl, "Enter your EVOLINK_API_KEY: ");
 
-  if (!falKey) {
-    logError("FAL_KEY is required!");
+  if (!apiKey) {
+    logError("EVOLINK_API_KEY is required!");
     return null;
   }
 
   // Basic validation
-  if (falKey.length < 10) {
+  if (apiKey.length < 10) {
     logWarn("That key looks too short. Make sure you copied the full key.");
   }
 
   logSuccess("API key received");
-  return falKey;
+  return apiKey;
 }
 
 // Install skill files
@@ -287,7 +288,7 @@ async function installSkill() {
 }
 
 // Update OpenClaw config
-async function updateOpenClawConfig(falKey) {
+async function updateOpenClawConfig(apiKey) {
   logStep("4/7", "Updating OpenClaw configuration...");
 
   let config = readJsonFile(OPENCLAW_CONFIG) || {};
@@ -298,9 +299,10 @@ async function updateOpenClawConfig(falKey) {
       entries: {
         [SKILL_NAME]: {
           enabled: true,
-          apiKey: falKey,
+          apiKey,
           env: {
-            FAL_KEY: falKey,
+            EVOLINK_API_KEY: apiKey,
+            EVOLINK_SIZE: "2304x4096",
           },
         },
       },
@@ -447,7 +449,7 @@ ${c("dim", "Your agent now has selfie superpowers!")}
 }
 
 // Handle reinstall
-async function handleReinstall(rl, falKey) {
+async function handleReinstall(rl, apiKey) {
   const reinstall = await ask(rl, "\nReinstall/update? (y/N): ");
 
   if (reinstall.toLowerCase() !== "y") {
@@ -485,9 +487,9 @@ async function main() {
       }
     }
 
-    // Step 2: Get FAL API key
-    const falKey = await getFalApiKey(rl);
-    if (!falKey) {
+    // Step 2: Get EvoLink API key
+    const apiKey = await getEvoLinkApiKey(rl);
+    if (!apiKey) {
       rl.close();
       process.exit(1);
     }
@@ -496,7 +498,7 @@ async function main() {
     await installSkill();
 
     // Step 4: Update OpenClaw config
-    await updateOpenClawConfig(falKey);
+    await updateOpenClawConfig(apiKey);
 
     // Step 5: Write IDENTITY.md
     await writeIdentity();
